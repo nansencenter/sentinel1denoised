@@ -16,7 +16,6 @@ from bs4 import BeautifulSoup
 from scipy.interpolate import InterpolatedUnivariateSpline, RectBivariateSpline
 from scipy.optimize import minimize
 from scipy.interpolate import interp1d
-from scipy.ndimage import gaussian_filter
 
 from s1denoise.utils import (
     cost,
@@ -25,6 +24,7 @@ from s1denoise.utils import (
     fill_gaps,
     cubic_hermite_interpolation,
     parse_azimuth_time,
+    gaussian_filter,
 )
 
 SPEED_OF_LIGHT = 299792458.

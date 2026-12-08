@@ -7,7 +7,12 @@ import scipy.linalg
 from scipy.stats import pearsonr
 from scipy.optimize import fminbound
 from scipy.interpolate import BSpline
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, gaussian_filter as scipy_gaussian_filter
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 def cubic_hermite_interpolation(x,y,xi):
     ''' Get interpolated value for given time '''
@@ -41,6 +46,24 @@ def pearson_r(x, y):
     ym = y.astype(dtype) - y.mean(dtype=dtype)
     r = np.dot(xm/scipy.linalg.norm(xm), ym/scipy.linalg.norm(ym))
     return max(min(r, 1.0), -1.0)
+
+def gaussian_filter(array, sigma, truncate=4.0):
+    """ Gaussian filter of a 2D array, same as scipy.ndimage.gaussian_filter(array, sigma)
+
+    If OpenCV is available, scipy's kernel and border mode ('reflect' = cv2.BORDER_REFLECT)
+    are applied with cv2.sepFilter2D, about twice faster for float64. Values then differ from
+    scipy by rounding only (~1e-15 relative for float64); NaNs spread the same way.
+    """
+    array = np.asarray(array)
+    if (cv2 is None or array.ndim != 2 or array.dtype not in (np.float32, np.float64)
+            or not np.isscalar(sigma) or not sigma > 1e-15):
+        return scipy_gaussian_filter(array, sigma, truncate=truncate)
+    radius = int(truncate * float(sigma) + 0.5)
+    x = np.arange(-radius, radius + 1)
+    kernel = np.exp(-0.5 / (float(sigma) * float(sigma)) * x ** 2)
+    kernel /= kernel.sum()
+    kernel = kernel.astype(array.dtype)
+    return cv2.sepFilter2D(np.ascontiguousarray(array), -1, kernel, kernel, borderType=cv2.BORDER_REFLECT)
 
 def cost(x, pix_valid, interp, y_ref):
     """ Cost function for finding noise LUT shift in Range """
