@@ -2,6 +2,8 @@ from collections import defaultdict
 from datetime import datetime
 
 import numpy as np
+import scipy
+import scipy.linalg
 from scipy.stats import pearsonr
 from scipy.optimize import fminbound
 from scipy.ndimage import distance_transform_edt
@@ -10,10 +12,39 @@ def cubic_hermite_interpolation(x,y,xi):
     ''' Get interpolated value for given time '''
     return np.polynomial.hermite.hermval(xi, np.polynomial.hermite.hermfit(x,y,deg=3))
 
+SCIPY_VERSION = tuple(int(i) for i in scipy.__version__.split('.')[:2])
+
+def pearson_r(x, y):
+    """ Pearson correlation coefficient (statistic of scipy.stats.pearsonr, without p-value)
+
+    In scipy < 1.14 building the p-value takes most of the time of scipy.stats.pearsonr, and
+    cost() calls it thousands of times per image. For these versions the statistic is computed
+    here with the same arithmetic as scipy (so the value is identical); for newer versions,
+    which compute it differently and faster, scipy.stats.pearsonr is used.
+    """
+    if SCIPY_VERSION >= (1, 14):
+        return pearsonr(x, y)[0]
+    x = np.asarray(x)
+    y = np.asarray(y)
+    n = len(x)
+    if n != len(y):
+        raise ValueError('x and y must have the same length.')
+    if n < 2:
+        raise ValueError('x and y must have length at least 2.')
+    if (x == x[0]).all() or (y == y[0]).all():
+        return np.nan
+    dtype = type(1.0 + x[0] + y[0])
+    if n == 2:
+        return dtype(np.sign(x[1] - x[0])*np.sign(y[1] - y[0]))
+    xm = x.astype(dtype) - x.mean(dtype=dtype)
+    ym = y.astype(dtype) - y.mean(dtype=dtype)
+    r = np.dot(xm/scipy.linalg.norm(xm), ym/scipy.linalg.norm(ym))
+    return max(min(r, 1.0), -1.0)
+
 def cost(x, pix_valid, interp, y_ref):
     """ Cost function for finding noise LUT shift in Range """
     y = interp(pix_valid+x)
-    return 1 - pearsonr(y_ref, y)[0]
+    return 1 - pearson_r(y_ref, y)
 
 def fit_noise_scaling_coeff(meanS0, meanN0, pixelIndex):
     """ Fit noise scaling coefficient on one vector of sigma0, nesz and pixel values """
