@@ -436,11 +436,17 @@ class Sentinel1Image():
                     (pixel[v1] >= frs) *
                     (pixel[v1] <= lrs) *
                     np.isfinite(z[v1]))[0]
+                # keep the first of repeated pixels (old IPF noise vectors repeat the last pixel)
+                _, first = np.unique(pixel[v1][valid2], return_index=True)
+                valid2 = valid2[first]
                 if valid2.size == 0:
                     z_vecs.append(np.zeros(pix_vec_fr.shape) + np.nan)
+                elif valid2.size == 1:
+                    z_vecs.append(np.zeros(pix_vec_fr.shape) + z[v1][valid2[0]])
                 else:
-                    # interpolator for one line
-                    z_interp1 = InterpolatedUnivariateSpline(pixel[v1][valid2], z[v1][valid2])
+                    # interpolator for one line (cubic, or lower order for very short vectors)
+                    z_interp1 = InterpolatedUnivariateSpline(
+                        pixel[v1][valid2], z[v1][valid2], k=min(3, valid2.size - 1))
                     z_vecs.append(z_interp1(pix_vec_fr))
         # interpolator for one subswath
         z_interp2 = RectBivariateSpline(swath_lines, pix_vec_fr, np.array(z_vecs))
