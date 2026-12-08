@@ -4,7 +4,7 @@ from datetime import datetime
 import numpy as np
 from scipy.stats import pearsonr
 from scipy.optimize import fminbound
-from scipy.ndimage.morphology import distance_transform_edt
+from scipy.ndimage import distance_transform_edt
 
 def cubic_hermite_interpolation(x,y,xi):
     ''' Get interpolated value for given time '''
@@ -39,8 +39,13 @@ def fit_noise_scaling_coeff(meanS0, meanN0, pixelIndex):
                              w=weight, deg=1, full=True)[1].item()
     return scalingFactor, correlationCoefficient, fitResidual
 
-def fill_gaps(array, mask, distance=15):
+def fill_gaps(array, mask, distance=15, tile=128):
     """ Fill gaps in input raster
+
+    Each masked pixel gets the value of the nearest unmasked pixel if it is within <distance>.
+    The distance transform is computed only for tiles with masked pixels, on windows padded
+    by ceil(distance)+1 pixels, which gives the same result as one transform of the whole
+    raster but is much faster and lighter when gaps are a small fraction of the raster.
 
     Parameters
     ----------
@@ -50,6 +55,8 @@ def fill_gaps(array, mask, distance=15):
         Where are gaps
     distance : int
         Minimum size of gap to fill
+    tile : int
+        Size of tiles in pixels (0: one transform of the whole raster)
 
     Returns
     -------
@@ -57,13 +64,40 @@ def fill_gaps(array, mask, distance=15):
         Ratser with gaps filled
 
     """
-    dist, indi = distance_transform_edt(
-        mask,
-        return_distances=True,
-        return_indices=True)
-    gpi = dist <= distance
-    r,c = indi[:,gpi]
-    array[gpi] = array[r,c]
+    mask = np.asarray(mask, dtype=bool)
+    rows, cols = mask.shape
+    if (not tile or not np.isfinite(distance) or mask.all()
+            or int(np.ceil(distance)) + 1 >= max(rows, cols)):
+        dist, indi = distance_transform_edt(
+            mask,
+            return_distances=True,
+            return_indices=True)
+        gpi = dist <= distance
+        r,c = indi[:,gpi]
+        array[gpi] = array[r,c]
+        return array
+
+    halo = int(np.ceil(distance)) + 1
+    for r0 in range(0, rows, tile):
+        r1 = min(r0 + tile, rows)
+        for c0 in range(0, cols, tile):
+            c1 = min(c0 + tile, cols)
+            if not mask[r0:r1, c0:c1].any():
+                continue
+            wr0, wc0 = max(r0 - halo, 0), max(c0 - halo, 0)
+            wr1, wc1 = min(r1 + halo, rows), min(c1 + halo, cols)
+            window = mask[wr0:wr1, wc0:wc1]
+            if window.all():
+                # no unmasked pixel within the halo: nothing to fill in this tile
+                continue
+            dist, indi = distance_transform_edt(
+                window,
+                return_distances=True,
+                return_indices=True)
+            core = (slice(r0 - wr0, r1 - wr0), slice(c0 - wc0, c1 - wc0))
+            gpi = (dist[core] <= distance) & mask[r0:r1, c0:c1]
+            r, c = np.nonzero(gpi)
+            array[r0 + r, c0 + c] = array[wr0 + indi[0][core][gpi], wc0 + indi[1][core][gpi]]
     return array
 
 def skip_swath_borders(swath_ids, skip=1):
