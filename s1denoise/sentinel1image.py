@@ -1078,18 +1078,23 @@ class Sentinel1Image():
         stateVectors = self.import_orbit(pol)
         orbitTime = np.array([ (t-self.time_coverage_center).total_seconds()
                                 for t in stateVectors['time'] ])
-        orbitAtGivenTime = { 'relativeAzimuthTime':relativeAzimuthTime,
-                             'positionXYZ':[],
-                             'velocityXYZ':[] }
-        for t in relativeAzimuthTime:
-            useIndices = sorted(np.argsort(abs(orbitTime-t))[:4])
-            for k in ['position', 'velocity']:
-                orbitAtGivenTime[k+'XYZ'].append([
-                    cubic_hermite_interpolation(orbitTime[useIndices],
-                        np.array(stateVectors[k][component])[useIndices], t)
-                    for component in ['x','y','z'] ])
-        for k in ['positionXYZ', 'velocityXYZ']:
-            orbitAtGivenTime[k] = np.squeeze(orbitAtGivenTime[k])
+        orbitAtGivenTime = { 'relativeAzimuthTime':relativeAzimuthTime }
+        times = np.asarray(relativeAzimuthTime, dtype=float).reshape(-1)
+        # four state vectors closest in time to each given time (same choice as for one time)
+        timeDistance = abs(orbitTime[None, :] - times[:, None])
+        useIndices = np.sort(np.argsort(timeDistance, axis=1)[:, :4], axis=1)
+        # one fit for each set of state vectors, evaluated for all times that use it
+        indexSets, setIndex = np.unique(useIndices, axis=0, return_inverse=True)
+        setIndex = setIndex.reshape(-1)
+        for k in ['position', 'velocity']:
+            xyz = np.zeros((times.size, 3))
+            for i, component in enumerate(['x','y','z']):
+                values = np.array(stateVectors[k][component])
+                for j, indices in enumerate(indexSets):
+                    gpi = setIndex == j
+                    xyz[gpi, i] = cubic_hermite_interpolation(
+                        orbitTime[indices], values[indices], times[gpi])
+            orbitAtGivenTime[k+'XYZ'] = np.squeeze(xyz)
         return orbitAtGivenTime
 
     def compute_roll(self, pol, antenna_pattern):
@@ -1432,9 +1437,7 @@ class Sentinel1Image():
                 subswathID = '%s%s' % (self.obsMode, iSW)
                 scallopingGain = self.scalloping_gain(pol, subswathID)
                 # assign computed scalloping gain into each subswath
-                valid = (subswathIndexMap==iSW)
-                scall_fs[valid] = (
-                    scallopingGain[:, np.newaxis] * np.ones((1,self.shape(pol)[1])))[valid]
+                np.copyto(scall_fs, scallopingGain[:, np.newaxis], where=(subswathIndexMap==iSW))
             return scall_fs
             
         noiseAzimuthVector = self.noise_azimuth(pol)
