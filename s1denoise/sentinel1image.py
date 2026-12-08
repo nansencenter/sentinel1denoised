@@ -911,7 +911,7 @@ class Sentinel1Image():
 
     def interp_nrv_full_size(self, z, line, pixel, pol, power=1):
         """ Interpolate noise range vectors to full size """
-        z_fs = np.zeros(self.shape(pol)) + np.nan
+        z_fs = np.full(self.shape(pol), np.nan)
         swath_names = [f'{self.obsMode}{i}' for i in self.swath_ids]
         for swath_name in swath_names:
             z_interp2, swath_coords = self.get_swath_interpolator(pol, swath_name, line, pixel, z)
@@ -924,9 +924,9 @@ class Sentinel1Image():
                 z_fs[fal:lal+1, frs:lrs+1] = z_arr_fs
         return z_fs
 
-    def get_corrected_nesz_full_size(self, pol, nesz):
-        """ Get corrected NESZ on full size matrix """
-        nesz_corrected = np.array(nesz)
+    def get_corrected_nesz_full_size(self, pol, nesz, inplace=False):
+        """ Get corrected NESZ on full size matrix (in place if <inplace>) """
+        nesz_corrected = nesz if inplace else np.array(nesz)
         ns, pb = self.import_denoisingCoefficients(pol)[:2]
         for swid in self.swath_ids:
             swath_name = f'{self.obsMode}{swid}'
@@ -950,8 +950,12 @@ class Sentinel1Image():
         src_filename = self.measurements[pol]
         ds = gdal.Open(src_filename)
         dn = ds.ReadAsArray()
+        ds = None
 
-        sigma0_fs = dn.astype(float)**2 / self.interp_nrv_full_size(
+        # same arithmetic as dn.astype(float)**2 / cal**2, without full-size temporaries
+        sigma0_fs = dn.astype(float)
+        sigma0_fs *= sigma0_fs
+        sigma0_fs /= self.interp_nrv_full_size(
             self.calibration(pol)['sigmaNought'],
             self.calibration(pol)['line'],
             self.calibration(pol)['pixel'],
@@ -1011,7 +1015,7 @@ class Sentinel1Image():
         nesz_fs *= self.get_scalloping_full_size(pol)
         # NERSC correction of NESZ magnitude
         if algorithm == 'NERSC':
-            nesz_fs = self.get_corrected_nesz_full_size(pol, nesz_fs)
+            nesz_fs = self.get_corrected_nesz_full_size(pol, nesz_fs, inplace=True)
         return nesz_fs
 
     def remove_thermal_noise(self, pol, algorithm='NERSC', remove_negative=True, min_dn=0):
@@ -1199,10 +1203,18 @@ class Sentinel1Image():
         if s0_offset == 0:
             sigma0o = sigma0
         else:
+            # in place (fewer full size arrays), with the same operations as
+            # sigma0o = (weight * sigma0g + snr * sigma0) / (weight + snr) + s0_offset
             sigma0 -= nesz
             sigma0g = gaussian_filter(sigma0, window)
-            snr = sigma0g / nesz
-            sigma0o = (weight * sigma0g + snr * sigma0) / (weight + snr) + s0_offset
+            snr = np.divide(sigma0g, nesz, out=nesz)
+            sigma0g *= weight
+            sigma0 *= snr
+            sigma0g += sigma0
+            snr += weight
+            sigma0g /= snr
+            sigma0g += s0_offset
+            sigma0o = sigma0g
 
         if remove_negative and np.nanmin(sigma0o) < 0:
             sigma0o = fill_gaps(sigma0o, sigma0o <= s0_min)
@@ -1424,9 +1436,9 @@ class Sentinel1Image():
                 else:
                     nav_interp = lambda x: z
                 lin_vec_fr = np.arange(fal, lal+1)
-                z_vec_fr = nav_interp(lin_vec_fr)
-                z_arr = np.repeat([z_vec_fr], (lrs-frs+1), axis=0).T
-                scall_fs[fal:lal+1, frs:lrs+1] = z_arr
+                z_vec_fr = np.asarray(nav_interp(lin_vec_fr), dtype=float)
+                # broadcast along range (same values as repeating the vector)
+                scall_fs[fal:lal+1, frs:lrs+1] = z_vec_fr.reshape(-1, 1)
         return scall_fs
 
     def get_geolocation_full_size(self, pol, name):
