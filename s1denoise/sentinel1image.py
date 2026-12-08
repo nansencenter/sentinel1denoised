@@ -20,6 +20,7 @@ from scipy.ndimage import gaussian_filter
 
 from s1denoise.utils import (
     cost,
+    eval_spline_on_grid,
     fit_noise_scaling_coeff,
     fill_gaps,
     cubic_hermite_interpolation,
@@ -918,9 +919,11 @@ class Sentinel1Image():
             for fal, lal, frs, lrs in zip(*swath_coords):
                 pix_vec_fr = np.arange(frs, lrs+1)
                 lin_vec_fr = np.arange(fal, lal+1)
-                z_arr_fs = z_interp2(lin_vec_fr, pix_vec_fr)
-                if power != 1:
-                    z_arr_fs = z_arr_fs**power
+                z_arr_fs = eval_spline_on_grid(z_interp2, lin_vec_fr, pix_vec_fr)
+                if power == 2:
+                    z_arr_fs *= z_arr_fs
+                elif power != 1:
+                    z_arr_fs **= power
                 z_fs[fal:lal+1, frs:lrs+1] = z_arr_fs
         return z_fs
 

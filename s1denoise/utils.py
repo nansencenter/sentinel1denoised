@@ -6,6 +6,7 @@ import scipy
 import scipy.linalg
 from scipy.stats import pearsonr
 from scipy.optimize import fminbound
+from scipy.interpolate import BSpline
 from scipy.ndimage import distance_transform_edt
 
 def cubic_hermite_interpolation(x,y,xi):
@@ -193,5 +194,26 @@ def solve(A, Y):
     Y_rec = np.dot(A, B[0])
     rmsd = np.sqrt(np.mean((Y - Y_rec)**2))
     return B[0].flatten(), rmsd
+
+def eval_spline_on_grid(spline, x, y):
+    """ Evaluate RectBivariateSpline on the grid x by y, same as spline(x, y)
+
+    The tensor product B_x @ C @ B_y.T is computed with dense basis matrices (BLAS), several
+    times faster than FITPACK bispev on large grids. As in bispev, coordinates are clipped to
+    the knot range. Values differ from bispev by rounding only (~1e-15 relative).
+    """
+    tx, ty, c = spline.tck
+    kx, ky = spline.degrees
+    nx, ny = len(tx) - kx - 1, len(ty) - ky - 1
+    # BSpline.design_matrix needs scipy >= 1.8; non-finite coefficients would spread through
+    # the zeros of dense basis matrices
+    if not hasattr(BSpline, 'design_matrix') or not np.all(np.isfinite(c)):
+        return spline(x, y)
+    xc = np.clip(np.asarray(x, dtype=float), tx[kx], tx[nx])
+    yc = np.clip(np.asarray(y, dtype=float), ty[ky], ty[ny])
+    bx = BSpline.design_matrix(xc, tx, kx).toarray()
+    by = BSpline.design_matrix(yc, ty, ky)
+    cby = np.ascontiguousarray((by @ c.reshape(nx, ny).T).T)
+    return bx @ cby
 
 parse_azimuth_time = lambda x : datetime.strptime(x, '%Y-%m-%dT%H:%M:%S.%f')
