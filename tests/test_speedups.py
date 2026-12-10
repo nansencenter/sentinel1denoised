@@ -1,4 +1,4 @@
-""" Checks that the faster helpers give the same results as the code they replace (synthetic data) """
+""" Checks that the faster code gives the same results as the code it replaces (synthetic data) """
 import types
 from datetime import datetime, timedelta
 
@@ -130,3 +130,70 @@ def test_orbit_at_given_time_is_identical(seed):
         for k in ['positionXYZ', 'velocityXYZ']:
             assert out[k].shape == ref[k].shape
             np.testing.assert_array_equal(out[k], ref[k])
+
+
+def remove_texture_noise_v140(sigma0, nesz, window=3, weight=0.1, s0_min=0):
+    """ Texture step of Sentinel1Image.remove_texture_noise of s1denoise 1.4.0 """
+    s0_offset = np.nanmean(nesz)
+    sigma0 -= nesz
+    sigma0g = scipy_gaussian_filter(sigma0, window)
+    snr = sigma0g / nesz
+    sigma0o = (weight * sigma0g + snr * sigma0) / (weight + snr) + s0_offset
+    if np.nanmin(sigma0o) < 0:
+        sigma0o = fill_gaps_v140(sigma0o, sigma0o <= s0_min)
+    return sigma0o
+
+
+def texture_scene(seed, shape=(300, 400)):
+    """ Synthetic sigma0 and NESZ: low SNR (many negative values after noise subtraction),
+    NaN borders as outside the swath, a zero NESZ pixel """
+    rng = np.random.default_rng(seed)
+    nesz = 1e-3 * (1 + 0.5 * np.sin(np.linspace(0, 6, shape[1])))[None] * np.ones(shape)
+    sigma0 = nesz + rng.gamma(1., 5e-4, shape) * rng.choice([0.1, 1, 10], shape) - 3e-4
+    sigma0[:7] = np.nan
+    sigma0[:, -11:] = np.nan
+    nesz[50, 60] = 0
+    image = types.SimpleNamespace(
+        IPFversion=3.3,
+        get_raw_sigma0_full_size=lambda pol, min_dn=0: sigma0.copy(),
+        get_nesz_full_size=lambda pol, algorithm: nesz.copy())
+    return image, sigma0, nesz
+
+
+@pytest.mark.parametrize('seed', range(5))
+def test_remove_texture_noise_is_identical_without_opencv(seed, monkeypatch):
+    import s1denoise.utils
+    monkeypatch.setattr(s1denoise.utils, 'cv2', None)
+    image, sigma0, nesz = texture_scene(seed)
+    out = Sentinel1Image.remove_texture_noise(image, 'HV')
+    ref = remove_texture_noise_v140(sigma0.copy(), nesz.copy())
+    assert out.dtype == ref.dtype
+    np.testing.assert_array_equal(out, ref)
+
+
+@pytest.mark.parametrize('seed', range(5))
+def test_remove_texture_noise_with_opencv(seed):
+    import s1denoise.utils
+    if s1denoise.utils.cv2 is None:
+        pytest.skip('OpenCV is not installed')
+    image, sigma0, nesz = texture_scene(seed)
+    out = Sentinel1Image.remove_texture_noise(image, 'HV')
+    ref = remove_texture_noise_v140(sigma0.copy(), nesz.copy())
+    np.testing.assert_array_equal(np.isnan(out), np.isnan(ref))
+    np.testing.assert_array_equal(out > 0, ref > 0)
+    np.testing.assert_allclose(out, ref, rtol=1e-9, atol=1e-12 * np.nanmax(np.abs(ref)))
+
+
+@pytest.mark.parametrize('seed', range(5))
+def test_remove_texture_noise_float32(seed):
+    image, sigma0, nesz = texture_scene(seed)
+    out = Sentinel1Image.remove_texture_noise(image, 'HV', dtype=np.float32)
+    ref = remove_texture_noise_v140(sigma0.copy(), nesz.copy())
+    assert out.dtype == np.float32
+    np.testing.assert_array_equal(np.isnan(out), np.isnan(ref))
+    valid = np.isfinite(ref)
+    rel = np.abs(out[valid] - ref[valid]) / np.abs(ref[valid])
+    # float32 rounding; larger relative differences only where the output is near zero
+    assert np.median(rel) < 1e-6
+    near_zero = np.abs(ref[valid]) < 1e-3 * np.nanmax(np.abs(ref))
+    assert np.all(rel[~near_zero] < 1e-4)
