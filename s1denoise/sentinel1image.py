@@ -16,14 +16,15 @@ from bs4 import BeautifulSoup
 from scipy.interpolate import InterpolatedUnivariateSpline, RectBivariateSpline
 from scipy.optimize import minimize
 from scipy.interpolate import interp1d
-from scipy.ndimage import gaussian_filter
 
 from s1denoise.utils import (
     cost,
+    eval_spline_on_grid,
     fit_noise_scaling_coeff,
     fill_gaps,
     cubic_hermite_interpolation,
     parse_azimuth_time,
+    gaussian_filter,
 )
 
 SPEED_OF_LIGHT = 299792458.
@@ -435,11 +436,17 @@ class Sentinel1Image():
                     (pixel[v1] >= frs) *
                     (pixel[v1] <= lrs) *
                     np.isfinite(z[v1]))[0]
+                # keep the first of repeated pixels (old IPF noise vectors repeat the last pixel)
+                _, first = np.unique(pixel[v1][valid2], return_index=True)
+                valid2 = valid2[first]
                 if valid2.size == 0:
                     z_vecs.append(np.zeros(pix_vec_fr.shape) + np.nan)
+                elif valid2.size == 1:
+                    z_vecs.append(np.zeros(pix_vec_fr.shape) + z[v1][valid2[0]])
                 else:
-                    # interpolator for one line
-                    z_interp1 = InterpolatedUnivariateSpline(pixel[v1][valid2], z[v1][valid2])
+                    # interpolator for one line (cubic, or lower order for very short vectors)
+                    z_interp1 = InterpolatedUnivariateSpline(
+                        pixel[v1][valid2], z[v1][valid2], k=min(3, valid2.size - 1))
                     z_vecs.append(z_interp1(pix_vec_fr))
         # interpolator for one subswath
         z_interp2 = RectBivariateSpline(swath_lines, pix_vec_fr, np.array(z_vecs))
@@ -911,22 +918,24 @@ class Sentinel1Image():
 
     def interp_nrv_full_size(self, z, line, pixel, pol, power=1):
         """ Interpolate noise range vectors to full size """
-        z_fs = np.zeros(self.shape(pol)) + np.nan
+        z_fs = np.full(self.shape(pol), np.nan)
         swath_names = [f'{self.obsMode}{i}' for i in self.swath_ids]
         for swath_name in swath_names:
             z_interp2, swath_coords = self.get_swath_interpolator(pol, swath_name, line, pixel, z)
             for fal, lal, frs, lrs in zip(*swath_coords):
                 pix_vec_fr = np.arange(frs, lrs+1)
                 lin_vec_fr = np.arange(fal, lal+1)
-                z_arr_fs = z_interp2(lin_vec_fr, pix_vec_fr)
-                if power != 1:
-                    z_arr_fs = z_arr_fs**power
+                z_arr_fs = eval_spline_on_grid(z_interp2, lin_vec_fr, pix_vec_fr)
+                if power == 2:
+                    z_arr_fs *= z_arr_fs
+                elif power != 1:
+                    z_arr_fs **= power
                 z_fs[fal:lal+1, frs:lrs+1] = z_arr_fs
         return z_fs
 
-    def get_corrected_nesz_full_size(self, pol, nesz):
-        """ Get corrected NESZ on full size matrix """
-        nesz_corrected = np.array(nesz)
+    def get_corrected_nesz_full_size(self, pol, nesz, inplace=False):
+        """ Get corrected NESZ on full size matrix (in place if <inplace>) """
+        nesz_corrected = nesz if inplace else np.array(nesz)
         ns, pb = self.import_denoisingCoefficients(pol)[:2]
         for swid in self.swath_ids:
             swath_name = f'{self.obsMode}{swid}'
@@ -950,8 +959,12 @@ class Sentinel1Image():
         src_filename = self.measurements[pol]
         ds = gdal.Open(src_filename)
         dn = ds.ReadAsArray()
+        ds = None
 
-        sigma0_fs = dn.astype(float)**2 / self.interp_nrv_full_size(
+        # same arithmetic as dn.astype(float)**2 / cal**2, without full-size temporaries
+        sigma0_fs = dn.astype(float)
+        sigma0_fs *= sigma0_fs
+        sigma0_fs /= self.interp_nrv_full_size(
             self.calibration(pol)['sigmaNought'],
             self.calibration(pol)['line'],
             self.calibration(pol)['pixel'],
@@ -1011,7 +1024,7 @@ class Sentinel1Image():
         nesz_fs *= self.get_scalloping_full_size(pol)
         # NERSC correction of NESZ magnitude
         if algorithm == 'NERSC':
-            nesz_fs = self.get_corrected_nesz_full_size(pol, nesz_fs)
+            nesz_fs = self.get_corrected_nesz_full_size(pol, nesz_fs, inplace=True)
         return nesz_fs
 
     def remove_thermal_noise(self, pol, algorithm='NERSC', remove_negative=True, min_dn=0):
@@ -1065,18 +1078,23 @@ class Sentinel1Image():
         stateVectors = self.import_orbit(pol)
         orbitTime = np.array([ (t-self.time_coverage_center).total_seconds()
                                 for t in stateVectors['time'] ])
-        orbitAtGivenTime = { 'relativeAzimuthTime':relativeAzimuthTime,
-                             'positionXYZ':[],
-                             'velocityXYZ':[] }
-        for t in relativeAzimuthTime:
-            useIndices = sorted(np.argsort(abs(orbitTime-t))[:4])
-            for k in ['position', 'velocity']:
-                orbitAtGivenTime[k+'XYZ'].append([
-                    cubic_hermite_interpolation(orbitTime[useIndices],
-                        np.array(stateVectors[k][component])[useIndices], t)
-                    for component in ['x','y','z'] ])
-        for k in ['positionXYZ', 'velocityXYZ']:
-            orbitAtGivenTime[k] = np.squeeze(orbitAtGivenTime[k])
+        orbitAtGivenTime = { 'relativeAzimuthTime':relativeAzimuthTime }
+        times = np.asarray(relativeAzimuthTime, dtype=float).reshape(-1)
+        # four state vectors closest in time to each given time (same choice as for one time)
+        timeDistance = abs(orbitTime[None, :] - times[:, None])
+        useIndices = np.sort(np.argsort(timeDistance, axis=1)[:, :4], axis=1)
+        # one fit for each set of state vectors, evaluated for all times that use it
+        indexSets, setIndex = np.unique(useIndices, axis=0, return_inverse=True)
+        setIndex = setIndex.reshape(-1)
+        for k in ['position', 'velocity']:
+            xyz = np.zeros((times.size, 3))
+            for i, component in enumerate(['x','y','z']):
+                values = np.array(stateVectors[k][component])
+                for j, indices in enumerate(indexSets):
+                    gpi = setIndex == j
+                    xyz[gpi, i] = cubic_hermite_interpolation(
+                        orbitTime[indices], values[indices], times[gpi])
+            orbitAtGivenTime[k+'XYZ'] = np.squeeze(xyz)
         return orbitAtGivenTime
 
     def compute_roll(self, pol, antenna_pattern):
@@ -1165,7 +1183,8 @@ class Sentinel1Image():
         return ( noiseScalingParameters, powerBalancingParameters, extraScalingParameters,
                  noiseVarianceParameters )
 
-    def remove_texture_noise(self, pol, window=3, weight=0.1, s0_min=0, remove_negative=True, algorithm='NERSC', min_dn=0, **kwargs):
+    def remove_texture_noise(self, pol, window=3, weight=0.1, s0_min=0, remove_negative=True, algorithm='NERSC', min_dn=0,
+                             dtype=None, **kwargs):
         """ Thermal noise removal followed by textural noise compensation using Method2
 
         Method2 is implemented as a weighted average of sigma0 and sigma0 smoothed with
@@ -1183,6 +1202,10 @@ class Sentinel1Image():
             Weight of smoothed signal
         s0_min : float
             Minimum value of sigma0 for clipping
+        dtype : numpy dtype or None
+            If given (e.g. np.float32), the texture step after the noise subtraction runs in this
+            dtype and the output has it. Default (None): float64 throughout, as before.
+            float32 is ~20% faster and lighter; values change by ~1e-7 relative except near zero.
 
         Returns
         -------
@@ -1198,11 +1221,24 @@ class Sentinel1Image():
         s0_offset = np.nanmean(nesz)
         if s0_offset == 0:
             sigma0o = sigma0
+            if dtype is not None:
+                sigma0o = sigma0o.astype(dtype, copy=False)
         else:
+            # in place (fewer full size arrays), with the same operations as
+            # sigma0o = (weight * sigma0g + snr * sigma0) / (weight + snr) + s0_offset
             sigma0 -= nesz
+            if dtype is not None:
+                sigma0 = sigma0.astype(dtype, copy=False)
+                nesz = nesz.astype(dtype, copy=False)
             sigma0g = gaussian_filter(sigma0, window)
-            snr = sigma0g / nesz
-            sigma0o = (weight * sigma0g + snr * sigma0) / (weight + snr) + s0_offset
+            snr = np.divide(sigma0g, nesz, out=nesz)
+            sigma0g *= weight
+            sigma0 *= snr
+            sigma0g += sigma0
+            snr += weight
+            sigma0g /= snr
+            sigma0g += s0_offset
+            sigma0o = sigma0g
 
         if remove_negative and np.nanmin(sigma0o) < 0:
             sigma0o = fill_gaps(sigma0o, sigma0o <= s0_min)
@@ -1401,9 +1437,7 @@ class Sentinel1Image():
                 subswathID = '%s%s' % (self.obsMode, iSW)
                 scallopingGain = self.scalloping_gain(pol, subswathID)
                 # assign computed scalloping gain into each subswath
-                valid = (subswathIndexMap==iSW)
-                scall_fs[valid] = (
-                    scallopingGain[:, np.newaxis] * np.ones((1,self.shape(pol)[1])))[valid]
+                np.copyto(scall_fs, scallopingGain[:, np.newaxis], where=(subswathIndexMap==iSW))
             return scall_fs
             
         noiseAzimuthVector = self.noise_azimuth(pol)
@@ -1424,9 +1458,9 @@ class Sentinel1Image():
                 else:
                     nav_interp = lambda x: z
                 lin_vec_fr = np.arange(fal, lal+1)
-                z_vec_fr = nav_interp(lin_vec_fr)
-                z_arr = np.repeat([z_vec_fr], (lrs-frs+1), axis=0).T
-                scall_fs[fal:lal+1, frs:lrs+1] = z_arr
+                z_vec_fr = np.asarray(nav_interp(lin_vec_fr), dtype=float)
+                # broadcast along range (same values as repeating the vector)
+                scall_fs[fal:lal+1, frs:lrs+1] = z_vec_fr.reshape(-1, 1)
         return scall_fs
 
     def get_geolocation_full_size(self, pol, name):
